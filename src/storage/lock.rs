@@ -1,13 +1,16 @@
-//! In-process path lock: a `.pdpw` file is never opened twice at once.
+//! Process-wide and cross-process exclusive store locks.
 //!
-//! The registry tracks the canonical identity of every open store file, so
-//! `./default.pdpw` and `default.pdpw` are the same file. A guard holds the
-//! entry and removes it on drop. Cross-process locking is not available
-//! without `unsafe`/libc in stable std; the rule is enforced per process.
+//! A persistent sibling lock file is locked with the safe, cross-platform `fs4`
+//! API. The OS releases the advisory lock when the process exits. Lock files
+//! are deliberately not removed: unlinking a locked file can split lock
+//! identity between processes. Identity is canonicalized as far as possible.
 
 use std::collections::HashSet;
+use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+use fs4::FileExt;
 
 /// Shared lock registry that outlives individual guards.
 pub type SharedPathLock = Arc<PathLock>;
@@ -15,12 +18,19 @@ pub type SharedPathLock = Arc<PathLock>;
 /// Errors from acquiring the path lock.
 #[derive(Debug, thiserror::Error)]
 pub enum LockError {
-    /// The file is already open in this process.
+    /// The file is already open in this process or another process.
     #[error("{0} is already open")]
     AlreadyOpen(String),
     /// The lock state could not be recorded.
     #[error("lock registry is poisoned")]
     Poisoned,
+    /// The lock file could not be opened or locked.
+    #[error("could not lock {path}: {source}")]
+    Io {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 /// Registry of store files currently open in this process.
@@ -36,19 +46,39 @@ impl PathLock {
         Self::default()
     }
 
-    /// Lock `path` for exclusive use, returning a guard that unlocks on drop.
-    ///
-    /// Fails with [`LockError::AlreadyOpen`] if the same file is already
-    /// locked.
+    /// Lock `path` exclusively in this process and across cooperating processes.
     pub fn lock(self: &Arc<Self>, path: &Path) -> Result<LockGuard, LockError> {
         let identity = identity(path);
         let mut open = self.open.lock().map_err(|_| LockError::Poisoned)?;
-        if !open.insert(identity.clone()) {
+        if open.contains(&identity) {
             return Err(LockError::AlreadyOpen(path.display().to_string()));
         }
+        let lock_path = lock_path(&identity);
+        if let Some(parent) = lock_path.parent() {
+            fs::create_dir_all(parent).map_err(|source| LockError::Io {
+                path: parent.display().to_string(),
+                source,
+            })?;
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|source| LockError::Io {
+                path: lock_path.display().to_string(),
+                source,
+            })?;
+        match FileExt::try_lock(&file) {
+            Ok(()) => (),
+            Err(_) => return Err(LockError::AlreadyOpen(path.display().to_string())),
+        }
+        open.insert(identity.clone());
         Ok(LockGuard {
             registry: Arc::clone(self),
             identity,
+            _file: file,
         })
     }
 }
@@ -58,6 +88,8 @@ impl PathLock {
 pub struct LockGuard {
     registry: Arc<PathLock>,
     identity: PathBuf,
+    // Keep the descriptor alive: OS lock lifetime is bound to it.
+    _file: File,
 }
 
 impl Drop for LockGuard {
@@ -66,6 +98,12 @@ impl Drop for LockGuard {
             open.remove(&self.identity);
         }
     }
+}
+
+fn lock_path(identity: &Path) -> PathBuf {
+    let mut name = identity.as_os_str().to_owned();
+    name.push(".pdpw.lock");
+    PathBuf::from(name)
 }
 
 /// Canonicalize the nearest existing ancestor too, so a lock taken before
@@ -79,7 +117,7 @@ fn identity(path: &Path) -> PathBuf {
     let mut ancestor = absolute.as_path();
     let mut suffix = Vec::new();
     loop {
-        if let Ok(mut canonical) = std::fs::canonicalize(ancestor) {
+        if let Ok(mut canonical) = fs::canonicalize(ancestor) {
             for component in suffix.iter().rev() {
                 canonical.push(component);
             }
@@ -102,57 +140,60 @@ mod tests {
 
     fn temp_file(tag: &str) -> (PathBuf, PathBuf) {
         let dir = std::env::temp_dir().join(format!("pdpw-lock-{tag}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
         let path = dir.join("a.pdpw");
-        std::fs::write(&path, b"x").expect("write file");
+        fs::write(&path, b"x").expect("write file");
         (dir, path)
     }
 
     #[test]
-    fn same_file_cannot_be_locked_twice() {
+    fn same_file_cannot_be_locked_twice_and_unlocks() {
         let (dir, path) = temp_file("twice");
         let lock = Arc::new(PathLock::new());
-        let guard = lock.lock(&path).expect("first lock succeeds");
+        let guard = lock.lock(&path).expect("first lock");
         assert!(matches!(lock.lock(&path), Err(LockError::AlreadyOpen(_))));
         drop(guard);
-        assert!(lock.lock(&path).is_ok(), "lock released on drop");
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(lock.lock(&path).is_ok());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn different_paths_to_same_file_are_one_identity() {
+    fn different_paths_to_same_file_share_identity() {
         let (dir, path) = temp_file("id");
         let via_dot = dir.join(".").join("a.pdpw");
         let lock = Arc::new(PathLock::new());
-        let _guard = lock.lock(&path).expect("first lock");
+        let _guard = lock.lock(&path).unwrap();
         assert!(matches!(
             lock.lock(&via_dot),
             Err(LockError::AlreadyOpen(_))
         ));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
     fn distinct_files_lock_independently() {
         let (dir, path) = temp_file("distinct");
         let other = dir.join("b.pdpw");
-        std::fs::write(&other, b"y").expect("write file");
+        fs::write(&other, b"y").unwrap();
         let lock = Arc::new(PathLock::new());
-        let _a = lock.lock(&path).expect("lock a");
+        let _a = lock.lock(&path).unwrap();
         assert!(lock.lock(&other).is_ok());
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(dir);
     }
+
     #[test]
-    fn missing_path_keeps_identity_after_creation() {
+    fn nonexistent_destination_identity_is_stable_after_creation() {
         let root = std::env::temp_dir().join(format!("pdpw-lock-create-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
         let path = root.join("nested").join("store.pdpw");
         let lock = Arc::new(PathLock::new());
-        let _guard = lock.lock(&path).unwrap();
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, b"x").unwrap();
+        let guard = lock.lock(&path).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"x").unwrap();
         assert!(matches!(lock.lock(&path), Err(LockError::AlreadyOpen(_))));
-        let _ = std::fs::remove_dir_all(root);
+        drop(guard);
+        let _ = fs::remove_dir_all(root);
     }
 }

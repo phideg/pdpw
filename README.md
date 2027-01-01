@@ -156,9 +156,15 @@ Categories=Utility;TextEditor
   a custom global allocator cannot be registered without `unsafe` (forbidden
   crate-wide), wiped memory is not guaranteed to be overwritten, and copies
   may survive in freed memory or swap. `zeroize` is best-effort in this sense.
-- Symlink checks are not race-free against another process changing the path.
-- The file is locked per process only. Two separate pdpw processes editing the
-  same store concurrently are not prevented from doing so.
+- Store locks are advisory, cross-process locks on a persistent sibling
+  `.pdpw.lock` file; all pdpw instances must cooperate. Lock files are not
+  removed, because unlinking can break lock identity. The OS releases locks
+  when a process exits.
+- Path checks and later storage operations are still separate operations.
+  Safe standard Rust does not provide portable directory-relative `openat`
+  semantics, so hostile concurrent replacement of parent directories or a
+  store entry is not fully prevented. Final-component symlinks are rejected
+  by storage checks, but this is not a race-free guarantee.
 - An attacker who knows the passphrase can decrypt the file. There is no
   protection against a compromised endpoint (keylogger, memory scraper) or
   against metadata such as file size and modification time.

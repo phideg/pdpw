@@ -23,6 +23,7 @@ argon2 = { version = "0.6", features = ["zeroize"] }
 chacha20poly1305 = "0.11"
 clap = { version = "4", features = ["derive"] }
 eframe = { version = "0.38", default-features = false, features = ["clipboard", "glow", "default_fonts", "x11", "wayland"] }
+fs4 = "1.1.1"
 getrandom = "0.4"
 hkdf = "0.13"
 ml-kem = { version = "0.3", features = ["zeroize", "getrandom"] }

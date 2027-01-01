@@ -339,7 +339,7 @@ Unix; on Windows the directory inherits the usual per-user ACLs.
 
 ### Reading and writing
 
-- `read_text(path, passphrase)` reads the file, decrypts it, and requires the
+- `read_text(path, passphrase)` rejects encrypted files larger than 256 MiB before reading (and caps the actual read to handle concurrent growth), decrypts the file, and requires the
   plaintext to be valid UTF-8 (otherwise `StorageError::NotUtf8`; the rejected
   bytes are zeroized). The editor is a text editor, so binary payloads are not
   supported.
@@ -356,15 +356,16 @@ names the file involved.
 
 ### Path lock
 
-`PathLock` is a registry of canonical file identities currently open in the
-process, protected by a `Mutex<HashSet<PathBuf>>`. `lock(path)` inserts the
-identity and returns a `LockGuard` that removes it on drop; a second lock of the
-same identity fails with `LockError::AlreadyOpen`. Identity is the canonical
-path if the file exists, otherwise an absolute path against the working
-directory, so `./default.pdpw` and `default.pdpw` are the same file.
-
-The lock is per process only: cross-process locking would need `unsafe`/libc on
-stable std, which the crate forbids.
+`PathLock` keeps a process-local registry of canonical identities and acquires
+an advisory cross-process lock on a persistent sibling `<store>.pdpw.lock` file
+using `fs4`. The lock file handle lives in `LockGuard`; the OS releases the lock
+when the handle closes or the process exits. A second lock in this process or
+another cooperating pdpw process fails with `LockError::AlreadyOpen`. Lock
+files are intentionally not removed: unlinking one while locked can let
+processes lock different inodes under the same path. Locks are advisory and
+only protect against applications that follow the same protocol. Identity is
+canonicalized through the nearest existing ancestor, so paths such as
+`./default.pdpw` and `default.pdpw` resolve alike in normal cases.
 
 ## UI
 

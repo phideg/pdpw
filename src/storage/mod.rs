@@ -16,13 +16,19 @@ pub use path::{
 };
 
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use zeroize::Zeroize as _;
 
 use crate::encryption::{self, EncryptionError, OpenedFile, Sealed};
+
+/// Maximum accepted encrypted store size (256 MiB).
+///
+/// This is checked before allocating/reading file contents. The cap is
+/// intentionally generous for text stores while bounding hostile inputs.
+pub const MAX_STORE_FILE_SIZE: u64 = 256 * 1024 * 1024;
 
 /// Errors from reading or writing a store file.
 #[derive(Debug, thiserror::Error)]
@@ -39,6 +45,9 @@ pub enum StorageError {
         #[source]
         source: std::io::Error,
     },
+    /// The file exceeds the maximum accepted encrypted size.
+    #[error("store file exceeds the maximum size of {0} bytes")]
+    TooLarge(u64),
     /// The file is not valid UTF-8 text after decryption.
     #[error("decrypted contents are not valid UTF-8")]
     NotUtf8,
@@ -62,10 +71,27 @@ impl std::fmt::Debug for Decrypted {
 ///
 /// The returned plaintext must be valid UTF-8 because the store is a text
 /// editor; anything else is rejected with [`StorageError::NotUtf8`]. Final
-/// component symlinks are rejected.
+/// component symlinks are rejected, and files larger than
+/// [`MAX_STORE_FILE_SIZE`] are rejected before reading their contents.
 pub fn read_text(path: &Path, passphrase: &str) -> Result<Decrypted, StorageError> {
     reject_symlink(path)?;
-    let bytes = fs::read(path).map_err(|source| io_err(path, source))?;
+    let mut file = fs::File::open(path).map_err(|source| io_err(path, source))?;
+    let metadata = file.metadata().map_err(|source| io_err(path, source))?;
+    if metadata.len() > MAX_STORE_FILE_SIZE {
+        return Err(StorageError::TooLarge(MAX_STORE_FILE_SIZE));
+    }
+    // Limit the read too, in case the file grows after checking metadata.
+    let capacity =
+        usize::try_from(metadata.len()).map_err(|_| StorageError::TooLarge(MAX_STORE_FILE_SIZE))?;
+    let mut bytes = Vec::with_capacity(capacity);
+    std::io::Read::by_ref(&mut file)
+        .take(MAX_STORE_FILE_SIZE + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|source| io_err(path, source))?;
+    if bytes.len() as u64 > MAX_STORE_FILE_SIZE {
+        bytes.zeroize();
+        return Err(StorageError::TooLarge(MAX_STORE_FILE_SIZE));
+    }
     let OpenedFile { plaintext } = encryption::open(&bytes, passphrase)?;
     let text = String::from_utf8(plaintext).map_err(|err| {
         let mut bytes = err.into_bytes();
@@ -117,6 +143,10 @@ fn write_text_inner(
     }
     let exists = reject_symlink(path)?;
     let Sealed { mut bytes } = encryption::seal(text.as_bytes(), passphrase)?;
+    if bytes.len() as u64 > MAX_STORE_FILE_SIZE {
+        bytes.zeroize();
+        return Err(StorageError::TooLarge(MAX_STORE_FILE_SIZE));
+    }
     let tmp = write_temp(path, &bytes);
     bytes.zeroize();
     let tmp = tmp?;
@@ -178,6 +208,12 @@ fn write_temp(path: &Path, contents: &[u8]) -> Result<TempFile, StorageError> {
             Err(err) => return Err(io_err(&tmp, err)),
         };
         let guard = TempFile(tmp);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|source| io_err(&guard.0, source))?;
+        }
         let result = file.write_all(contents).and_then(|()| file.sync_all());
         drop(file);
         result.map_err(|source| io_err(&guard.0, source))?;
@@ -227,6 +263,21 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&root);
     }
+    #[test]
+    fn oversized_store_is_rejected_before_decryption() {
+        let root = std::env::temp_dir().join(format!("pdpw-large-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("store.pdpw");
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(MAX_STORE_FILE_SIZE + 1).unwrap();
+        assert!(matches!(
+            read_text(&path, "pw"),
+            Err(StorageError::TooLarge(_))
+        ));
+        let _ = fs::remove_dir_all(root);
+    }
+
     #[test]
     fn decrypted_debug_redacts_text() {
         let value = Decrypted {
