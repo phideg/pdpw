@@ -1,127 +1,81 @@
-#![windows_subsystem = "windows"]
-mod about;
-mod editor;
-mod galloc;
-mod modal;
-mod store;
+//! Binary entry point: parse the CLI, lock the store path, run the egui app.
 
-use std::{io::IsTerminal, path::Path};
+use std::process::ExitCode;
+use std::sync::Arc;
 
-use about::MsgPopup;
-use anyhow::{Context, anyhow};
-use editor::Editor;
-use galloc::SecureGlobalAlloc;
+use eframe::egui;
+use pdpw::app::AppState;
+use pdpw::cli::Cli;
+use pdpw::storage::{PathLock, SharedPathLock};
+use pdpw::ui::view::View;
 
-#[global_allocator]
-static GA: galloc::SecureGlobalAlloc = SecureGlobalAlloc;
-
-const DEFAULT_FILE_NAME: &str = "default.pdpw";
-const VERSION: &str = env!("CARGO_PKG_VERSION");
-
-struct Cli {
-    pdpw_file: String,
-    skip_cleanup: bool,
+/// The eframe app wrapper.
+struct PdpwApp {
+    state: AppState,
+    view: View,
+    lock: SharedPathLock,
+    skip_clipboard_cleanup: bool,
 }
 
-impl Cli {
-    fn print_help(prog_name: &str, err: Option<&str>) {
-        let mut help_message = format!(
-            r"
-Simple passvault application [v{VERSION}]
-
-Synopsis:
-    {prog_name} [OPTIONS] <path-to-pdpw-file>
-
-Options:
-    --skip-clipboard-cleanup      Do not cleanup OS clipboard on program exit
-    --help                        Print this message
-
-"
-        );
-        if let Some(err_msg) = err.as_ref() {
-            help_message = format!("{err_msg}\n\n{help_message}");
-        }
-        if std::io::stdin().is_terminal() {
-            println!("{help_message}");
-        } else {
-            let help = std::sync::Arc::new(help_message);
-            iced::application(
-                move || MsgPopup::new((*help).clone()),
-                MsgPopup::update,
-                MsgPopup::view,
-            )
-            .run()
-            .expect("Failed to run application!");
-        }
-        if err.is_some() {
-            std::process::exit(1);
-        } else {
-            std::process::exit(0);
-        }
+impl eframe::App for PdpwApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.view.handle_close_request(ctx, &mut self.state);
     }
 
-    fn parse_arguments() -> anyhow::Result<Self> {
-        let args: Vec<String> = std::env::args().collect();
-        let prog_name = args.first().map_or("pdpw", std::string::String::as_str);
-        if args.len() > 3 {
-            Cli::print_help(prog_name, Some("Error: Wrong number of arguments!"));
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.view.show(ui, &mut self.state, &self.lock);
+    }
+
+    /// Wipe the plaintext held in memory and clear the clipboard on exit.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.state.scrub();
+        if let Err(err) = pdpw::cleanup::on_exit(self.skip_clipboard_cleanup) {
+            eprintln!("pdpw: {err}");
         }
-        if args.iter().any(|v| v.contains("--help")) {
-            Cli::print_help(prog_name, None);
-        }
-        let skip_cleanup = args.iter().any(|v| v.contains("--skip-clipboard-cleanup"));
-        if !skip_cleanup && args.len() > 2 {
-            Cli::print_help(
-                prog_name,
-                Some(&format!("Error: Unexpected option {}", args[1])),
-            );
-        }
-        let pdpw_file = if args.len() == 1 || skip_cleanup && args.len() == 2 {
-            // use default pdpw file path
-            dirs::home_dir()
-                .and_then(|p| {
-                    let p = p.join(DEFAULT_FILE_NAME);
-                    p.to_str().map(std::string::ToString::to_string)
-                })
-                .unwrap_or_else(|| "{DEFAULT_FILE_NAME}".to_string())
-        } else {
-            args.last().cloned().ok_or(anyhow!("Invalid pdpw file"))?
-        };
-        if !Path::new(&pdpw_file)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("pdpw"))
-        {
-            Cli::print_help(prog_name, Some("Error: Expected *.pdpw file!"));
-        }
-        Ok(Self {
-            pdpw_file,
-            skip_cleanup,
-        })
     }
 }
 
-fn main() -> anyhow::Result<()> {
-    let args = Cli::parse_arguments()?;
+/// The 64x64 RGBA icon, embedded at compile time.
+const ICON: &[u8] = include_bytes!("../assets/pdpw_icon.rgba");
 
-    let pdpw_file = std::sync::Arc::new(args.pdpw_file);
-    iced::application(
-        move || Editor::new(&pdpw_file.clone()),
-        Editor::update,
-        Editor::view,
-    )
-    .title("PdPw - Your Personal Passvault")
-    .subscription(Editor::subscription)
-    .default_font(iced::Font::MONOSPACE)
-    .run()?;
-
-    if !args.skip_cleanup {
-        // clear clipboard at the end
-        let mut clipboard =
-            arboard::Clipboard::new().with_context(|| "Couldn't access the clipboard!")?;
-        clipboard
-            .clear()
-            .with_context(|| "Something went wrong while trying to clean the clipboard")?;
+fn icon() -> egui::IconData {
+    assert_eq!(ICON.len(), 64 * 64 * 4);
+    egui::IconData {
+        rgba: ICON.to_vec(),
+        width: 64,
+        height: 64,
     }
+}
 
-    Ok(())
+fn main() -> ExitCode {
+    let cli = Cli::parse_args();
+    let path = match cli.store_path() {
+        Ok(path) => path,
+        Err(err) => {
+            eprintln!("pdpw: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let lock: SharedPathLock = Arc::new(PathLock::new());
+    let state = AppState::new(path);
+    let app = PdpwApp {
+        state,
+        view: View::default(),
+        lock,
+        skip_clipboard_cleanup: cli.skip_clipboard_cleanup,
+    };
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([900.0, 640.0])
+            .with_icon(icon()),
+        ..Default::default()
+    };
+    let result = eframe::run_native("pdpw", options, Box::new(move |_cc| Ok(Box::new(app))));
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("pdpw: {err}");
+            ExitCode::FAILURE
+        }
+    }
 }
