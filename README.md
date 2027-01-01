@@ -1,10 +1,9 @@
 # pdpw
 
 A very simple password store, that basically reads and writes an encrypted
-textfile containing whatever you did put there. The `*.pdpw` files encrypted
-using post-quantum cryptography.
+textfile containing whatever you did put there.
 
-pdpw files are encrypted with a hybrid X25519 + ML-KEM-768 key exchange and
+The `*.pdpw` files are encrypted with a hybrid X25519 + ML-KEM-768 key exchange and
 ChaCha20-Poly1305, with the passphrase stretched by Argon2id. The passphrase is
 the only secret; there is no key file to keep alongside the store.
 
