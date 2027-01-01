@@ -1,2 +1,3 @@
 /target
 **/*.pdpw
+!tests/legacy_age.pdpw

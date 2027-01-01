@@ -1,31 +1,49 @@
 [package]
 name = "pdpw"
-version = "0.7.4"
+version = "0.8.0"
 edition = "2024"
+rust-version = "1.101"
+description = "Yet another password app: a code editor over an encrypted, post-quantum-protected .pdpw file"
+license = "MIT OR Apache-2.0"
+publish = false
+authors = ["phideg <deglerp@googlemail.com>"]
+
+[[bin]]
+name = "pdpw"
+path = "src/main.rs"
+
+[lib]
+name = "pdpw"
+path = "src/lib.rs"
+
+[dependencies]
+age = "0.13.0"
+arboard = { version = "3.7.0", default-features = false, features = ["wayland-data-control"] }
+argon2 = { version = "0.6", features = ["zeroize"] }
+chacha20poly1305 = "0.11"
+clap = { version = "4", features = ["derive"] }
+eframe = { version = "0.38", default-features = false, features = ["clipboard", "glow", "default_fonts", "x11", "wayland"] }
+getrandom = "0.4"
+hkdf = "0.13"
+ml-kem = { version = "0.3", features = ["zeroize", "getrandom"] }
+sha2 = "0.11"
+thiserror = "2"
+x25519-dalek = { version = "3", features = ["static_secrets", "zeroize", "getrandom"] }
+zeroize = { version = "1", features = ["derive"] }
+
+# Linux/BSD only: match the winit defaults that eframe's `default` feature would
+# enable — client-side decorations on Wayland (`sctk-adwaita`) and loading
+# libwayland at runtime (`dlopen`) so no wayland dev libraries are needed to
+# build. On Windows and macOS winit needs no extra features.
+[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "android", target_os = "ios"))))'.dependencies]
+winit = { version = "0.30.13", default-features = false, features = ["wayland-csd-adwaita", "wayland-dlopen"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+warnings = "deny"
 
 [lints.clippy]
-# Enable pedantic lints (opinionated but useful for code quality)
-pedantic = "warn"
-
-# Cherry-pick useful restriction lints (enable only what fits your project)
-unwrap_used = "warn"
-panic = "warn"
-todo = "warn"
-unimplemented = "warn"
-unreachable = "warn"
-dbg_macro = "warn"
-
-# Allow some pedantic lints that might be too strict for your codebase
-# (uncomment and adjust as needed)
-# needless_lifetimes = "allow"
-# single_match_else = "allow"
-# explicit_iter_loop = "allow"
-
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
-[dependencies]
-age = { version = "0.11.3", features = ["async"] }
-anyhow = { version = "1.0.102" }
-arboard = { version = "3.6.1" }
-dirs = { version = "6.0.0" }
-iced = { version = "0.14.0", features = ["tokio"] }
-tokio = { version = "1.52.1", features = ["fs"] }
+all = { level = "deny", priority = 0 }
+pedantic = { level = "deny", priority = 0 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
